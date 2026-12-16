@@ -64,6 +64,8 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(main.parse_priority_list('纸盒, FPC'), ['纸盒', 'FPC', '金豆'])
         self.assertEqual(main.parse_priority_list(''), ['纸盒', 'FPC', '金豆'])
         self.assertEqual(main.parse_priority_list('FPC,纸盒,FPC,金豆'), ['FPC', '纸盒', '金豆'])
+        self.assertEqual(main.parse_priority_list('纸盒，金豆，fpc'), ['纸盒', '金豆', 'fpc'])
+        self.assertEqual(main.parse_priority_list('纸盒,Bean,FPC'), ['纸盒', '金豆', 'FPC'])
 
 
 class TestBark(unittest.TestCase):
@@ -176,6 +178,72 @@ class TestSignIn(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertIn('10元FPC优惠券', msg)
         self.assertEqual(session.get.call_args_list[-1].kwargs['params']['couponId'], 101)
+
+    @patch('main.requests.Session')
+    def test_seventh_day_beans_before_fpc_claims_beans_when_box_exhausted(self, mock_session_cls):
+        """配置 纸盒,金豆,fpc 时，纸盒上限后应按顺序领取金豆而非跳过金豆去领 FPC"""
+        session = mock_session_cls.return_value.__enter__.return_value
+        coupon_list = [
+            make_coupon_item(102, '15元纸盒包装券', 'BOX', can_exchange=False),
+            make_coupon_item(101, '10元FPC优惠券', 'FPC', can_exchange=True),
+        ]
+        session.get.side_effect = [
+            self._assets_ok(200),
+            self._config_not_signed(),
+            make_response(200, {'code': 200, 'success': True, 'data': {'status': 1, 'gainNum': 0}}),
+            make_response(200, {'code': 200, 'success': True, 'data': coupon_list}),
+            make_response(200, {'code': 200, 'success': True, 'data': {'gainNum': 8}}),
+        ]
+        with patch.object(main, 'SEVENTH_DAY_PRIORITY', '纸盒，金豆，fpc'):
+            kind, msg, warnings = main.sign_in('valid_token', retries=1, backoff=0)
+        self.assertEqual(kind, 'gained')
+        self.assertEqual(warnings, [])
+        self.assertIn('纸盒券本月已达上限或已兑完', msg)
+        self.assertIn('获取8个金豆', msg)
+        self.assertIn('当前总数：208', msg)
+        self.assertEqual(session.get.call_args_list[-1].args[0], main.SEVENTH_DAY_URL)
+
+    @patch('main.requests.Session')
+    def test_seventh_day_beans_fail_falls_through_to_subsequent_coupon(self, mock_session_cls):
+        """配置 纸盒,金豆,fpc 时，纸盒上限且金豆接口失败，应继续尝试后续的 FPC 券"""
+        session = mock_session_cls.return_value.__enter__.return_value
+        coupon_list = [
+            make_coupon_item(102, '15元纸盒包装券', 'BOX', can_exchange=False),
+            make_coupon_item(101, '10元FPC优惠券', 'FPC', can_exchange=True),
+        ]
+        session.get.side_effect = [
+            self._assets_ok(200),
+            self._config_not_signed(),
+            make_response(200, {'code': 200, 'success': True, 'data': {'status': 1, 'gainNum': 0}}),
+            make_response(200, {'code': 200, 'success': True, 'data': coupon_list}),
+            make_response(200, {'code': 500, 'success': False, 'message': '金豆通道维护'}),
+            make_response(200, {'code': 200, 'success': True, 'data': True}),
+        ]
+        with patch.object(main, 'SEVENTH_DAY_PRIORITY', '纸盒,金豆,fpc'):
+            kind, msg, warnings = main.sign_in('valid_token', retries=1, backoff=0)
+        self.assertEqual(kind, 'gained')
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('金豆通道维护', warnings[0])
+        self.assertIn('10元FPC优惠券', msg)
+        self.assertEqual(session.get.call_args_list[-1].kwargs['params']['couponId'], 101)
+
+    @patch('main.requests.Session')
+    def test_seventh_day_beans_first_skips_coupon_list_fetch(self, mock_session_cls):
+        """配置 金豆 排第一时，直接领取金豆且无需请求优惠券列表接口"""
+        session = mock_session_cls.return_value.__enter__.return_value
+        session.get.side_effect = [
+            self._assets_ok(200),
+            self._config_not_signed(),
+            make_response(200, {'code': 200, 'success': True, 'data': {'status': 1, 'gainNum': 0}}),
+            make_response(200, {'code': 200, 'success': True, 'data': {'gainNum': 8}}),
+        ]
+        with patch.object(main, 'SEVENTH_DAY_PRIORITY', '金豆,纸盒,FPC'):
+            kind, msg, warnings = main.sign_in('valid_token', retries=1, backoff=0)
+        self.assertEqual(kind, 'gained')
+        self.assertEqual(warnings, [])
+        self.assertIn('获取8个金豆', msg)
+        called_urls = [c.args[0] for c in session.get.call_args_list]
+        self.assertNotIn(main.COUPON_LIST_URL, called_urls)
 
     @patch('main.requests.Session')
     def test_seventh_day_all_coupons_exhausted_falls_back_to_beans_cleanly(self, mock_session_cls):

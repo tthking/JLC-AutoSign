@@ -96,15 +96,16 @@ def parse_config_pairs(token_raw, send_key_raw):
 
 
 def parse_priority_list(raw):
-    """解析第7天领奖优先级配置，并确保始终保留金豆作为最终兜底"""
-    items = [part.strip() for part in str(raw or '').split(',') if part.strip()]
+    """解析第7天领奖优先级配置，兼容中英文逗号，并确保始终保留金豆作为兜底"""
+    normalized = str(raw or '').replace('，', ',')
+    items = [part.strip() for part in normalized.split(',') if part.strip()]
     if not items:
         return ['纸盒', 'FPC', '金豆']
 
     seen = set()
     ordered = []
     for item in items:
-        key = '金豆' if item in ('金豆', 'BEAN', 'bean') else item
+        key = '金豆' if item.upper() in ('金豆', 'BEAN') else item
         if key.upper() not in seen:
             seen.add(key.upper())
             ordered.append(key)
@@ -320,29 +321,62 @@ def _claim_voucher_beans(session, headers, account_label, integral_voucher, reas
 
 
 def _claim_seventh_day(session, headers, account_label, integral_voucher):
-    """按优先级顺序领取第7天奖励（默认：纸盒券 -> FPC券 -> 8金豆兜底），并记录异常告警"""
+    """严格按优先级顺序领取第7天奖励（默认：纸盒券 -> FPC券 -> 8金豆兜底），并记录异常告警"""
     priorities = parse_priority_list(SEVENTH_DAY_PRIORITY)
-    coupon_targets = [p for p in priorities if p != '金豆']
     warnings = []
+    coupons = None
+    coupon_fetch_failed = False
+    beans_attempted = False
 
-    if not coupon_targets:
-        return _claim_voucher_beans(session, headers, account_label, integral_voucher)
-
-    coupons, fetch_err = _fetch_coupon_list(session, headers)
-    if fetch_err:
-        print(f"⚠️ [账号{account_label}] {fetch_err}，将自动兜底领取金豆")
-        warnings.append(f'{fetch_err}，已自动兜底领取金豆')
-        return _claim_voucher_beans(
-            session, headers, account_label, integral_voucher,
-            reason_note='券列表查询异常，兜底金豆', warnings=warnings
-        )
-
-    print(f"🎫 [账号{account_label}] 第7天可选优惠券: {_format_coupon_summary(coupons)}")
-
+    attempted_coupon_targets = []
     matched_any_target = False
     exhausted_targets = []
 
-    for keyword in coupon_targets:
+    for keyword in priorities:
+        if keyword == '金豆':
+            beans_attempted = True
+            reason = ''
+            if attempted_coupon_targets:
+                if not matched_any_target:
+                    summary = _format_coupon_summary(coupons or [])
+                    warnings.append(
+                        f"未在列表中匹配到任何目标券({','.join(attempted_coupon_targets)})，可能官方改名；当前列表：{summary}"
+                    )
+                    reason = '未匹配到目标券，兜底金豆'
+                elif exhausted_targets and not warnings:
+                    reason = f"{'/'.join(exhausted_targets)}券本月已达上限或已兑完"
+                else:
+                    reason = '目标券领取失败，兜底金豆'
+
+            kind, msg, bean_warnings = _claim_voucher_beans(
+                session, headers, account_label, integral_voucher,
+                reason_note=reason, warnings=warnings
+            )
+            if kind == 'gained':
+                return kind, msg, bean_warnings
+            warnings = bean_warnings
+            continue
+
+        if coupon_fetch_failed:
+            continue
+
+        if coupons is None:
+            coupons, fetch_err = _fetch_coupon_list(session, headers)
+            if fetch_err:
+                coupon_fetch_failed = True
+                if not beans_attempted:
+                    print(f"⚠️ [账号{account_label}] {fetch_err}，将自动兜底领取金豆")
+                    warnings.append(f'{fetch_err}，已自动兜底领取金豆')
+                    return _claim_voucher_beans(
+                        session, headers, account_label, integral_voucher,
+                        reason_note='券列表查询异常，兜底金豆', warnings=warnings
+                    )
+                print(f"⚠️ [账号{account_label}] {fetch_err}")
+                warnings.append(fetch_err)
+                continue
+            print(f"🎫 [账号{account_label}] 第7天可选优惠券: {_format_coupon_summary(coupons)}")
+
+        attempted_coupon_targets.append(keyword)
         matched = [c for c in coupons if _matches_coupon_keyword(c, keyword)]
         if not matched:
             print(f"⚠️ [账号{account_label}] 可选券列表中未匹配到目标【{keyword}】")
@@ -371,19 +405,14 @@ def _claim_seventh_day(session, headers, account_label, integral_voucher):
         print(f"⚠️ [账号{account_label}] 领取【{coupon_label}】失败: {claim_err}")
         warnings.append(f"领取【{coupon_label}】(id={chosen['id']})失败: {claim_err}")
 
-    if not matched_any_target:
-        summary = _format_coupon_summary(coupons)
-        warnings.append(f"未在列表中匹配到任何目标券({','.join(coupon_targets)})，可能官方改名；当前列表：{summary}")
-        reason = '未匹配到目标券，兜底金豆'
-    elif exhausted_targets and not warnings:
-        reason = f"{'/'.join(exhausted_targets)}券本月已达上限或已兑完"
-    else:
-        reason = '目标券领取失败，兜底金豆'
+    if not beans_attempted:
+        return _claim_voucher_beans(
+            session, headers, account_label, integral_voucher,
+            reason_note='目标券领取失败，兜底金豆', warnings=warnings
+        )
 
-    return _claim_voucher_beans(
-        session, headers, account_label, integral_voucher,
-        reason_note=reason, warnings=warnings
-    )
+    detail = '；'.join(warnings) if warnings else '所有候选奖励均不可领或领取失败'
+    return 'failed', f'❌ 账号({account_label})：第七天奖励领取失败 - {detail}', warnings
 
 
 def _attach_coupon_preview(session, headers, account_label, summary_msg, warnings):
